@@ -11,7 +11,8 @@ you can do so by skipping to the :ref:`bill of materials <bom>` section.
 Prerequisites
 ^^^^^^^^^^^^^
 
-- `Python 3.8+ <https://www.python.org/downloads/>`_
+- `Python 3.10 <https://www.python.org/downloads/>`_
+- `uv <https://docs.astral.sh/uv/>`_
 - `Git <https://git-scm.com/downloads>`_
 - `Arduino IDE <https://www.arduino.cc/en/software>`_ or `PlatformIO <https://platformio.org/install/ide?install=vscode>`_
 - `Visual Studio Code <https://code.visualstudio.com/download>`_ or IDE of your choice
@@ -47,47 +48,51 @@ Clone the repository
    git clone https://github.com/PeriniM/Rotary-Pendulum-RL.git
    cd Rotary-Pendulum-RL
 
-Create a virtual environment
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-It is recommended to create a virtual environment to install the dependencies in order to avoid conflicts with other projects.
-
-.. code-block:: bash
-
-   python -m venv venv
-   # python3 -m venv venv
-
-Activate the virtual environment
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-All the commands must be executed in the virtual environment. If you are not familiar with virtual environments, please read the `Python Virtual Environments: A Primer <https://realpython.com/python-virtual-environments-a-primer/>`_ article.
-
-To activate the virtual environment, run the following command:
-
-.. code-block:: bash
-
-   # Windows
-   .\venv\Scripts\activate
-   # Linux
-   source venv/bin/activate
-
 Install the dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-In the **requirements.txt** file you will find all the dependencies needed to run the code. To install them, run the following command:
+Python dependencies are managed with **uv** and **pyproject.toml**. From the repository root, run:
 
-.. code-block:: bash
+.. code-block:: powershell
 
-   pip install -r requirements.txt
-   # pip3 install -r requirements.txt
+   uv sync
 
-If you plan to implement some reinforcement learning algorithms, especially using `Stable Baselines 3 <https://stable-baselines.readthedocs.io/en/master/>`_, you will need to install the Pytorch dependencies.
-Go to the `Pytorch website <https://pytorch.org/>`_, fill the installation wizard and run the command that will be provided to you. In this way you can opt to use the GPU or not.
-An example of the command is the following:
+This installs the base simulation/control dependencies. Stable-Baselines3, PyTorch, TensorFlow, and Sphinx are optional extras:
 
-.. code-block:: bash
+.. code-block:: powershell
 
-   pip3 install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+   # RL training stack: Stable-Baselines3 + CUDA PyTorch
+   uv sync --extra rl
+
+   # Older DQN/TensorFlow stack
+   uv sync --extra tensorflow
+
+   # Documentation build stack
+   uv sync --extra docs
+
+The project currently targets Python 3.10 because TensorFlow 2.10.1 is used for the older DQN code and is not available for newer Windows Python versions.
+
+GPU acceleration
+^^^^^^^^^^^^^^^^
+
+Stable-Baselines3 uses PyTorch. On a CUDA-capable NVIDIA GPU, verify that the driver and CUDA toolkit are visible:
+
+.. code-block:: powershell
+
+   nvidia-smi
+   nvcc --version
+
+The ``rl`` extra is configured for the CUDA 11.8 PyTorch wheels:
+
+.. code-block:: powershell
+
+   uv sync --extra rl
+
+Verify that PyTorch sees the GPU:
+
+.. code-block:: powershell
+
+   uv run --extra rl python -c "import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'no cuda')"
 
 Test the installation
 ^^^^^^^^^^^^^^^^^^^^^
@@ -96,13 +101,18 @@ Test the installation
 
     .. code-block:: bash
 
-       python ./simulation/pybullet/main.py
-       # python3 ./simulation/pybullet/main.py
+       uv run python ./simulation/pybullet/main.py
 
 - Let's test if the modules works. Run the following command:
 
     .. code-block:: bash
 
-       python -m control.reinforcement_learning.src.main
+       uv run python -m control.reinforcement_learning.src.main
        # or
-       python -m control.pid.src.main
+       uv run python -m control.pid.src.main
+
+- Verify the SAC training entrypoint:
+
+    .. code-block:: powershell
+
+       uv run --extra rl python -m control.reinforcement_learning.src.main_sb3 --help

@@ -12,7 +12,7 @@ class RealPendulumEnv(gym.Env):
 
     metadata = {"render_modes": ["human"]}
 
-    def __init__(self, port, baudrate, render_mode="human"):
+    def __init__(self, port, baudrate, render_mode="human", episode_seconds=5.0):
         super(RealPendulumEnv, self).__init__()
         """
         Initialize the environment.
@@ -39,18 +39,28 @@ class RealPendulumEnv(gym.Env):
         self.render_mode = render_mode
         self.name = "RealPendulum"
         self.nbJoint = 1
-        self.num_state = 2
+        self.num_state = 5
         self.action = 0.0
         self.motorAngle = 0.0
+        self.motorAngularVelocity = 0.0
+        self._previous_motor_angle = None
+        self._previous_motor_time = None
+        self.episode_seconds = float(episode_seconds)
+        self.episode_start_time = None
         self.terminated = False
         self.truncated = False
+        self.episode_reward = 0.0
         self.iterCount = 0
         self.maxIter = 1000
         self.omega_max = 10.0
+        self.motor_angle_limit = 150.0
+        self.max_motor_speed = 4000.0 * (2 * np.pi) / 3200
         self.range_actions = np.array([-1.0, 1.0])
-        self.range_observation = np.array([-1.0, 1.0])
-        self.observation_space = spaces.Box(low=self.range_observation[0], high=self.range_observation[1], shape=(self.num_state,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-1.0, high=1.0, shape=(self.num_state,), dtype=np.float32)
         self.action_space = spaces.Box(low=self.range_actions[0], high=self.range_actions[1], shape=(1,), dtype=np.float32)
+        self.state = np.zeros(self.num_state, dtype=np.float32)
+        self.barAngle = 0.0
+        self.barAngularVelocity = 0.0
         # variable to store angles of one episode
         self.episode_angles = []
     
@@ -70,27 +80,32 @@ class RealPendulumEnv(gym.Env):
 
         # Reset the episode angles
         self.episode_angles = []
+        self.episode_reward = 0.0
+        self.truncated = False
+        self._previous_motor_angle = None
+        self._previous_motor_time = None
+        self.episode_start_time = time.monotonic()
 
         # Send command to pendulum to go to home position.
         self.send_serial("0,1")
         # Wait for the pendulum to report it has finished resetting.
         while (1):
-            self.observation_space, self.motorAngle, self.terminated = self.reader.get_state()
+            self.state, self.motorAngle, self.terminated = self.get_state()
             if not self.terminated:
                 break
 
         # Reset iteration count
         self.iterCount = 0
-        self.info = {"episode": {"r": 0.0, "l": self.iterCount}}
+        self.info = {"episode": {"r": 0.0, "l": self.iterCount}, "elapsed_time": 0.0}
 
-        return self.observation_space.astype(np.float32), self.info
+        return self.state.astype(np.float32), self.info
     
     def step(self, action):
         """
         Take a step in the environment
 
         Args:
-            action (float): Motor speed percentage [-100, 100]
+            action (float): Normalized motor speed command [-1, 1]
 
         Returns:
             state (np.array): [bar angle, bar angular velocity]
@@ -101,22 +116,26 @@ class RealPendulumEnv(gym.Env):
         """
 
         # Send action to pendulum over serial
-        self.send_serial(f"{action*100},0")
-        self.action = action
+        action_normalized = float(np.clip(np.asarray(action).reshape(-1)[0], -1.0, 1.0))
+        self.send_serial(f"{action_normalized * 100.0},0")
+        self.action = action_normalized
         # Read state and episode done flag from serial
-        self.observation_space, self.motorAngle, self.terminated = self.reader.get_state()
+        self.state, self.motorAngle, self.terminated = self.get_state()
 
         # Store the angles of the episode for reward penalty
-        self.episode_angles.append(self.state[0])
+        self.episode_angles.append(self.state[1])
         
         # Calculate reward
-        reward = self.calculate_reward(self.observation_space)
+        reward = self.calculate_reward(self.state, action_normalized)
         self.episode_reward += reward
         self.iterCount += 1
         self.reset_policy(self.maxIter)
-        self.info = {"episode": {"r": self.episode_reward, "l": self.iterCount}}
+        elapsed_time = 0.0
+        if self.episode_start_time is not None:
+            elapsed_time = time.monotonic() - self.episode_start_time
+        self.info = {"episode": {"r": self.episode_reward, "l": self.iterCount}, "elapsed_time": elapsed_time}
 
-        return self.observation_space.astype(np.float32), reward, self.terminated, self.truncated, self.info
+        return self.state.astype(np.float32), reward, self.terminated, self.truncated, self.info
 
     def send_serial(self, command):
         """
@@ -131,6 +150,40 @@ class RealPendulumEnv(gym.Env):
 
         self.ser.write(f"{command}\n".encode())
         # time.sleep(0.1)
+
+    def get_state(self):
+        raw_state, motor_angle, episode_done = self.reader.get_state()
+        bar_angle = float(raw_state[0]) * np.pi
+        bar_angular_velocity = float(raw_state[1]) * self.omega_max
+        motor_velocity = self.estimate_motor_velocity(motor_angle)
+        self.barAngle = bar_angle
+        self.barAngularVelocity = bar_angular_velocity
+        self.motorAngularVelocity = motor_velocity
+
+        normalized_state = np.array(
+            [
+                np.sin(bar_angle),
+                np.cos(bar_angle),
+                np.clip(bar_angular_velocity / self.omega_max, -1.0, 1.0),
+                np.clip(motor_angle / self.motor_angle_limit, -1.0, 1.0),
+                np.clip(np.deg2rad(motor_velocity) / self.max_motor_speed, -1.0, 1.0),
+            ],
+            dtype=np.float32,
+        )
+        return normalized_state, motor_angle, bool(episode_done)
+
+    def estimate_motor_velocity(self, motor_angle):
+        current_time = time.monotonic()
+        if self._previous_motor_angle is None or self._previous_motor_time is None:
+            self._previous_motor_angle = motor_angle
+            self._previous_motor_time = current_time
+            return 0.0
+
+        dt = max(current_time - self._previous_motor_time, 1e-6)
+        motor_velocity = (motor_angle - self._previous_motor_angle) / dt
+        self._previous_motor_angle = motor_angle
+        self._previous_motor_time = current_time
+        return motor_velocity
     
     def reset_policy(self, reset_count=200):
         """
@@ -143,50 +196,43 @@ class RealPendulumEnv(gym.Env):
             None
         """
 
-        if self.iterCount > reset_count:
-            self.terminated = True
+        if self.episode_start_time is not None and time.monotonic() - self.episode_start_time >= self.episode_seconds:
+            self.truncated = True
     
-    def calculate_reward(self, state):
+    def calculate_reward(self, state, action_normalized=0.0):
         """
         Calculate the reward for the current state
 
         Args:
-            state (np.array): [bar angle, bar angular velocity]
+            state (np.array): [sin(theta), cos(theta), theta_dot, motor_angle, motor_velocity]
 
         Returns:
             reward (float): Reward for the current state
         """
 
-        # Constants to scale the angle and velocity penalties
-        ANGLE_WEIGHT = 1.0
-        VELOCITY_WEIGHT = 0.1
-        MOTOR_ANGLE_WEIGHT = 1.0
-        ACTION_WEIGHT = 0.01
+        sin_theta, cos_theta, theta_dot, motor_angle, motor_velocity = state
 
-        # Penalize the angle to be minimized
-        angle_penalty = ANGLE_WEIGHT * (state[0] ** 2)
-        # Penalize the angular velocity to be minimized
-        velocity_penalty = VELOCITY_WEIGHT * (state[1] ** 2)
+        upright_reward = 0.5 * (1.0 - cos_theta)
+        velocity_penalty = 0.01 * theta_dot**2
+        motor_angle_penalty = 0.02 * motor_angle**2
+        motor_velocity_penalty = 0.002 * motor_velocity**2
+        action_penalty = 0.001 * action_normalized**2
 
-        # Penalize the motor angle to be minimized
-        motor_angle = self.motorAngle / 180.0
-        motor_angle_penalty = MOTOR_ANGLE_WEIGHT * (motor_angle ** 2)
+        reward = (
+            upright_reward
+            - velocity_penalty
+            - motor_angle_penalty
+            - motor_velocity_penalty
+            - action_penalty
+        )
 
-        # Penalize the action to be minimized
-        action_penalty = ACTION_WEIGHT * (self.action ** 2)
+        if upright_reward > 0.97 and abs(theta_dot) < 0.2:
+            reward += 0.25
 
-        # Reward is higher when penalties are lower
-        reward = -(angle_penalty + velocity_penalty + motor_angle_penalty + action_penalty)
+        if self.terminated:
+            reward -= 2.0
 
-        # Penalize the reward if the average angle of the episode is close to pi
-        # after 3/4 of the maximum iterations
-        if self.iterCount > self.maxIter*3/4:
-            if np.abs(np.mean(self.episode_angles)) < (np.pi-0.8):
-                reward-=100.0
-        # if self.terminated:
-        #     if self.iterCount < self.maxIter*1/10:
-        #         reward-=100.0
-        return reward
+        return float(reward)
 
     def render(self, camera=False):
         """

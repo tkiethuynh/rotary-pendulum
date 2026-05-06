@@ -32,12 +32,12 @@ while True:
     # if observation[0] < 0:
     #     observation[0] = observation[0] + 2 * np.pi
     # compute error and control signal 
-    control_signal = energy_controller.control(observation[0], observation[1])
-    print(f"Bar Angle: {observation[0]}, Bar Velocity: {observation[1]}, Motor Angle: {env.motorAngle}, Control Signal: {control_signal}")
+    control_signal = energy_controller.control(env.barAngle, env.barAngularVelocity)
+    print(f"Bar Angle: {env.barAngle}, Bar Velocity: {env.barAngularVelocity}, Motor Angle: {env.motorAngle}, Control Signal: {control_signal}")
     # print(f"Error: {error}, Control Signal: {control_signal}")
 
     # step environment with pid control signal
-    observation, reward, done, _, _= env.step(control_signal)
+    observation, reward, done, _, _= env.step(np.clip(control_signal / 100.0, -1.0, 1.0))
     # render environment
     env.render()
     # reset pid controller and position if pendulum goes out of bounds

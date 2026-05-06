@@ -14,7 +14,14 @@ class PyBulletPendulumEnv(gym.Env):
 
     metadata = {"render_modes": ["human"]}
 
-    def __init__(self, render_mode="human"):
+    def __init__(
+        self,
+        render_mode="human",
+        frame_skip=1,
+        real_time_render=True,
+        render_fps=240.0,
+        episode_seconds=5.0,
+    ):
         super(PyBulletPendulumEnv, self).__init__()
         """
         Initialize the PyBullet Rotary Pendulum environment
@@ -33,31 +40,48 @@ class PyBulletPendulumEnv(gym.Env):
         else:
             self.physicsClient = p.connect(p.DIRECT)
 
-        p.setAdditionalSearchPath(pybullet_data.getDataPath())
-        p.setGravity(0, 0, -9.806)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.physicsClient)
+        self.physics_timestep = 1.0 / 240.0
+        p.setRealTimeSimulation(0, physicsClientId=self.physicsClient)
+        p.setTimeStep(self.physics_timestep, physicsClientId=self.physicsClient)
+        p.setGravity(0, 0, -9.806, physicsClientId=self.physicsClient)
+        self.gui_enabled = render_mode == "human"
+        self.frame_skip = max(1, int(frame_skip))
+        self.real_time_render = real_time_render
+        self.render_fps = render_fps
+        self.episode_seconds = max(self.physics_timestep, float(episode_seconds))
         # move camera to focus on the robot
-        p.resetDebugVisualizerCamera(cameraDistance=0.4, cameraYaw=0, cameraPitch=-30, cameraTargetPosition=[0,0,0.1])
+        p.resetDebugVisualizerCamera(cameraDistance=0.4, cameraYaw=0, cameraPitch=-30, cameraTargetPosition=[0,0,0.1], physicsClientId=self.physicsClient)
         # Load the plane and pendulum URDF
-        self.planeId = p.loadURDF("plane.urdf")
+        if self.gui_enabled:
+            # Avoid showing spawn/reposition artifacts while loading/resetting.
+            p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0, physicsClientId=self.physicsClient)
+        self.planeId = p.loadURDF("plane.urdf", physicsClientId=self.physicsClient)
         self.load_pendulum_urdf()
+        if self.gui_enabled:
+            p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1, physicsClientId=self.physicsClient)
 
         # Define other environment parameters
         self.name = "PyBulletPendulum"
         self.nbJoint = 1
-        self.num_state = 2
+        self.num_state = 5
         self.action = 0.0
         self.n_actions = 101
         self.range_actions = np.array([-1.0, 1.0])
-        self.range_observation = np.array([-1.0, 1.0])
-        self.observation_space = spaces.Box(low=self.range_observation[0], high=self.range_observation[1], shape=(self.num_state,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-1.0, high=1.0, shape=(self.num_state,), dtype=np.float32)
         self.action_space = spaces.Box(low=self.range_actions[0], high=self.range_actions[1], shape=(1,), dtype=np.float32)
+        self.state = np.zeros(self.num_state, dtype=np.float32)
+        self.barAngle = 0.0
+        self.barAngularVelocity = 0.0
         self.motorAngle = 0.0
+        self.motorAngularVelocity = 0.0
         self.terminated = False
         self.truncated = False
         self.info = {}
         self.iterCount = 0
-        self.maxIter = 1500
+        self.maxIter = int(np.ceil(self.episode_seconds / (self.physics_timestep * self.frame_skip)))
         self.omega_max = 10.0
+        self.motor_angle_limit_rad = np.deg2rad(150.0)
         self.episode_reward = 0.0
         
         # variable to store angles of one episode
@@ -82,12 +106,13 @@ class PyBulletPendulumEnv(gym.Env):
         urdf_path = os.path.join(curr_dir, '..', '..', '..', 'simulation', 'urdf', robot_urdf)
         self.robotId = p.loadURDF(urdf_path, cubeStartPos, cubeStartOrientation,
                                 #   flags=p.URDF_USE_INERTIA_FROM_FILE,
-                                  useFixedBase=True
+                                  useFixedBase=True,
+                                  physicsClientId=self.physicsClient
                                   )
 
         # Define joint indices as per your URDF structure
-        self.motor_joint_idx = [p.getJointInfo(self.robotId, i)[1] for i in range(p.getNumJoints(self.robotId))].index(b'Revolute_3')
-        self.bar_joint_idx = [p.getJointInfo(self.robotId, i)[1] for i in range(p.getNumJoints(self.robotId))].index(b'Revolute_5')
+        self.motor_joint_idx = [p.getJointInfo(self.robotId, i, physicsClientId=self.physicsClient)[1] for i in range(p.getNumJoints(self.robotId, physicsClientId=self.physicsClient))].index(b'Revolute_3')
+        self.bar_joint_idx = [p.getJointInfo(self.robotId, i, physicsClientId=self.physicsClient)[1] for i in range(p.getNumJoints(self.robotId, physicsClientId=self.physicsClient))].index(b'Revolute_5')
 
         # Define real robot parameters
         self.steps_per_rev = 3200
@@ -120,99 +145,99 @@ class PyBulletPendulumEnv(gym.Env):
         self.episode_angles = []
         self.episode_reward = 0.0
         self.terminated = False
+        self.truncated = False
         # Send command to pendulum to reset to random position
         self.send_fake_serial([0, 1])
 
         # get the state from the pendulum
-        self.observation_space, self.motorAngle, self.terminated = self.get_state()
+        self.state, self.motorAngle, self.terminated = self.get_state()
 
         # Reset iteration count
         self.iterCount = 0
-        self.info = {"episode": {"r": 0.0, "l": self.iterCount}}
+        self.info = {"episode": {"r": 0.0, "l": self.iterCount}, "sim_time": 0.0}
     
-        return self.observation_space.astype(np.float32), self.info
+        return self.state.astype(np.float32), self.info
     
     def step(self, action):
         """
         Take a step in the environment
 
         Args:
-            action (float): Motor speed percentage [-100, 100]
+            action (float): Normalized motor speed command [-1, 1]
 
         Returns:
             state (np.array): [bar angle, bar angular velocity]
         """
 
-        # multiply the action by 100 to get the percentage
-        self.action = action*100.0
+        if not p.isConnected(self.physicsClient):
+            self.terminated = True
+            self.truncated = True
+            self.info = {"episode": {"r": self.episode_reward, "l": self.iterCount}, "disconnected": True}
+            return self.state.astype(np.float32), 0.0, self.terminated, self.truncated, self.info
+
+        # SB3 passes actions as arrays. Store both normalized action and motor percentage.
+        action_normalized = float(np.clip(np.asarray(action).reshape(-1)[0], -1.0, 1.0))
+        self.action = action_normalized * 100.0
         # Send action to pendulum over serial
         self.send_fake_serial([self.action, 0])
+        for _ in range(self.frame_skip):
+            p.stepSimulation(physicsClientId=self.physicsClient)
+            if self.gui_enabled and self.real_time_render and self.render_fps > 0:
+                time.sleep(1.0 / self.render_fps)
         # Read state and episode done flag from serial
-        self.observation_space, self.motorAngle, self.terminated = self.get_state()
+        self.state, self.motorAngle, self.terminated = self.get_state()
 
-        # Store the angles of the episode for reward penalty
-        self.episode_angles.append(self.observation_space[0])
+        # Store cosine for episode diagnostics; cos(theta)=-1 means upright.
+        self.episode_angles.append(self.state[1])
         
         # Calculate reward
-        reward = self.calculate_reward(self.observation_space)
+        reward = self.calculate_reward(self.state, action_normalized)
         self.episode_reward += reward
         self.iterCount += 1
         self.reset_policy(self.maxIter)
-        self.info = {"episode": {"r": self.episode_reward, "l": self.iterCount}}
+        self.info = {
+            "episode": {"r": self.episode_reward, "l": self.iterCount},
+            "sim_time": self.iterCount * self.frame_skip * self.physics_timestep,
+        }
 
         # return normalized_state, reward, self.done
-        return self.observation_space.astype(np.float32), reward, self.terminated, self.truncated, self.info
+        return self.state.astype(np.float32), reward, self.terminated, self.truncated, self.info
     
-    def calculate_reward(self, state):
+    def calculate_reward(self, state, action_normalized=0.0):
         """
         Calculate the reward for the current state
 
         Args:
-            state (np.array): [bar angle, bar angular velocity]
+            state (np.array): [sin(theta), cos(theta), theta_dot, motor_angle, motor_velocity]
 
         Returns:
             reward (float): Reward for the current state
         """
 
-        # Constants to scale the bar and motor angle penalties
-        ANGLE_WEIGHT = 1.0
-        VELOCITY_WEIGHT = 0.1
-        MOTOR_ANGLE_WEIGHT = 0.001
-        ACTION_WEIGHT = 0.001
+        sin_theta, cos_theta, theta_dot, motor_angle, motor_velocity = state
 
-        # Calculate the angle penalty
-        angle_penalty = ANGLE_WEIGHT * (state[0]) ** 2
-        # Calculate the velocity penalty
-        velocity_penalty = VELOCITY_WEIGHT * (state[1]) ** 2
-        # Calculate the motor angle penalty
-        # motor_angle_penalty = MOTOR_ANGLE_WEIGHT * (self.motorAngle/self.motor_angle_range[1]) ** 2
-        # Calculate the action penalty
-        action_penalty = ACTION_WEIGHT * (self.action/100) ** 2
+        # theta=0 is hanging down (cos=1), theta=pi is upright (cos=-1).
+        upright_reward = 0.5 * (1.0 - cos_theta)
+        velocity_penalty = 0.01 * theta_dot**2
+        motor_angle_penalty = 0.02 * motor_angle**2
+        motor_velocity_penalty = 0.002 * motor_velocity**2
+        action_penalty = 0.001 * action_normalized**2
 
-        # Calculate the reward
-        reward = - (angle_penalty + velocity_penalty)
+        reward = (
+            upright_reward
+            - velocity_penalty
+            - motor_angle_penalty
+            - motor_velocity_penalty
+            - action_penalty
+        )
 
-        # NEW REWARD FUNCTION
-        # reward range [-1, 0]
-        # angle_target = 0.0
-        # angular_velocity_target = 0.0
-        # motor_angle_target = 0.0
+        if upright_reward > 0.97 and abs(theta_dot) < 0.2:
+            reward += 0.25
 
-        # reward = -1/2 * (np.abs(state[0] - angle_target)/np.pi + np.abs(self.motorAngle - motor_angle_target)/self.motor_angle_range[1])
-        # reward = - 1/2 * (np.abs(state[0] - angle_target) + np.abs(state[1] - angular_velocity_target))
-        # if the episode is done with enough iterations
-        # if self.iterCount > int(self.maxIter/2) and self.done:
-        #     # if the average of the bar angles is less than 90 degrees
-        #     if np.abs(np.mean(self.episode_angles)) < np.deg2rad(90):
-        #         reward += 100.0
+        if self.out_of_range:
+            reward -= 2.0
 
-        # if the episode is done with not enough iterations
-        # if self.iterCount < int(self.maxIter/10) and self.terminated:
-        #     # if the motor angle is out of range
-        #     if self.out_of_range:
-        #         reward -= 2000.0
-        
-        return reward
+        return float(reward)
     
     def reset_policy(self, reset_count=200):
         """
@@ -226,7 +251,7 @@ class PyBulletPendulumEnv(gym.Env):
         """
 
         if self.iterCount >= reset_count:
-            self.terminated = True
+            self.truncated = True
 
     def send_fake_serial(self, command):
         """
@@ -254,6 +279,7 @@ class PyBulletPendulumEnv(gym.Env):
                                     jointIndex=self.motor_joint_idx,
                                     controlMode=p.VELOCITY_CONTROL,
                                     targetVelocity=motor_speed,
+                                    physicsClientId=self.physicsClient,
                                     )
 
         # time.sleep(0.1)
@@ -271,35 +297,39 @@ class PyBulletPendulumEnv(gym.Env):
             done (bool): Episode done flag
         """
 
-        # Get the bar angle
-        bar_angle = p.getJointState(self.robotId, self.bar_joint_idx)[0] + self.bar_compensation_angle
-        # Get bar angular velocity
-        bar_angular_velocity = p.getJointState(self.robotId, self.bar_joint_idx)[1]
-        # Get the motor angle
-        motor_angle = np.rad2deg(p.getJointState(self.robotId, self.motor_joint_idx)[0] + self.motor_compensation_angle)
+        if not p.isConnected(self.physicsClient):
+            return np.zeros(self.num_state, dtype=np.float32), 0.0, True
 
-        # Map the motor angle to the correct range
-        if motor_angle > self.motor_angle_range[1] or motor_angle < self.motor_angle_range[0]:
-            self.out_of_range = True
-        else:
-            self.out_of_range = False
-            
-        # Adjusting the bar angle to map correctly
-        bar_angle = bar_angle % (2 * np.pi)  # Normalize the angle to be within 0 to 2π
-        if bar_angle > np.pi:
-            bar_angle -= 2 * np.pi  # Adjust angles greater than π to be between -π to π
-        
-        if bar_angle > 0:
-            bar_angle = np.pi - bar_angle
-        elif bar_angle < 0:
-            bar_angle = -np.pi - bar_angle
+        bar_joint_state = p.getJointState(self.robotId, self.bar_joint_idx, physicsClientId=self.physicsClient)
+        motor_joint_state = p.getJointState(self.robotId, self.motor_joint_idx, physicsClientId=self.physicsClient)
 
-        # round the states to 4 decimal places
-        bar_angle = round(bar_angle/np.pi, 4)
-        bar_angular_velocity = round(bar_angular_velocity/self.omega_max, 4)
-        motor_angle = round(motor_angle, 4)
+        bar_angle = self.normalize_angle(bar_joint_state[0] + self.bar_compensation_angle)
+        bar_angular_velocity = bar_joint_state[1]
+        motor_angle = motor_joint_state[0] + self.motor_compensation_angle
+        motor_angular_velocity = motor_joint_state[1]
 
-        return np.array([bar_angle, bar_angular_velocity]), motor_angle, self.out_of_range
+        self.out_of_range = bool(abs(motor_angle) > self.motor_angle_limit_rad)
+        self.barAngle = round(bar_angle, 4)
+        self.barAngularVelocity = round(bar_angular_velocity, 4)
+        self.motorAngle = round(np.rad2deg(motor_angle), 4)
+        self.motorAngularVelocity = round(motor_angular_velocity, 4)
+
+        normalized_state = np.array(
+            [
+                np.sin(bar_angle),
+                np.cos(bar_angle),
+                np.clip(bar_angular_velocity / self.omega_max, -1.0, 1.0),
+                np.clip(motor_angle / self.motor_angle_limit_rad, -1.0, 1.0),
+                np.clip(motor_angular_velocity / self.max_motor_speed, -1.0, 1.0),
+            ],
+            dtype=np.float32,
+        )
+
+        return normalized_state, self.motorAngle, bool(self.out_of_range)
+
+    @staticmethod
+    def normalize_angle(angle):
+        return (angle + np.pi) % (2 * np.pi) - np.pi
     
     def reset_robot(self, mode="random"):
         """
@@ -319,28 +349,38 @@ class PyBulletPendulumEnv(gym.Env):
             motor_angle = np.deg2rad(np.random.uniform(self.motor_angle_range[0], self.motor_angle_range[1]))
 
             # Set the robot to the random position
-            p.resetJointState(self.robotId, self.bar_joint_idx, targetValue=bar_angle)
+            if self.gui_enabled:
+                p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0, physicsClientId=self.physicsClient)
+            p.resetJointState(self.robotId, self.bar_joint_idx, targetValue=bar_angle, physicsClientId=self.physicsClient)
             # p.resetJointState(self.robotId, self.motor_joint_idx, targetValue=motor_angle)
-            p.resetJointState(self.robotId, self.motor_joint_idx, targetValue=-self.motor_compensation_angle)
+            p.resetJointState(self.robotId, self.motor_joint_idx, targetValue=-self.motor_compensation_angle, physicsClientId=self.physicsClient)
             # set bar velocity with no force
             p.setJointMotorControl2(bodyUniqueId=self.robotId,
                                     jointIndex=self.bar_joint_idx,
                                     controlMode=p.VELOCITY_CONTROL,
                                     targetVelocity=bar_angular_velocity,
-                                    force=0
+                                    force=0,
+                                    physicsClientId=self.physicsClient,
                                     )
+            if self.gui_enabled:
+                p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1, physicsClientId=self.physicsClient)
         elif mode == "home":
             # Reset the robot to the home position
-            p.resetJointState(self.robotId, self.bar_joint_idx, targetValue=-self.bar_compensation_angle)
-            p.resetJointState(self.robotId, self.motor_joint_idx, targetValue=-self.motor_compensation_angle)
+            if self.gui_enabled:
+                p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0, physicsClientId=self.physicsClient)
+            p.resetJointState(self.robotId, self.bar_joint_idx, targetValue=-self.bar_compensation_angle, physicsClientId=self.physicsClient)
+            p.resetJointState(self.robotId, self.motor_joint_idx, targetValue=-self.motor_compensation_angle, physicsClientId=self.physicsClient)
 
             # set bar velocity with no force
             p.setJointMotorControl2(bodyUniqueId=self.robotId,
                                     jointIndex=self.bar_joint_idx,
                                     controlMode=p.VELOCITY_CONTROL,
                                     targetVelocity=0,
-                                    force=0
+                                    force=0,
+                                    physicsClientId=self.physicsClient,
                                     )
+            if self.gui_enabled:
+                p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1, physicsClientId=self.physicsClient)
         
         return self.get_state()[0]
     
@@ -354,9 +394,8 @@ class PyBulletPendulumEnv(gym.Env):
         Returns:
             None
         """
-        p.stepSimulation()
         if self.render_mode == "human":
-            time.sleep(1./fps)
+            time.sleep(1.0 / fps)
     
     def close(self):
         """
@@ -368,6 +407,7 @@ class PyBulletPendulumEnv(gym.Env):
         Returns:
             None
         """
-        p.disconnect()
+        if p.isConnected(self.physicsClient):
+            p.disconnect(physicsClientId=self.physicsClient)
         
     

@@ -28,13 +28,13 @@ observation, reward, done, _, _ = env.step(0)
 while True:
 
     # compute error and control signal 
-    error = (desired_bar_angle - observation[0]) + (desired_bar_velocity - observation[1]) # + K_motor * (desired_motor_angle - env.motorAngle)
+    error = (desired_bar_angle - env.barAngle) + (desired_bar_velocity - env.barAngularVelocity) # + K_motor * (desired_motor_angle - env.motorAngle)
     control_signal = pid.compute(error)
-    print(f"Bar Angle: {observation[0]}, Bar Velocity: {observation[1]}, Motor Angle: {env.motorAngle}, Control Signal: {control_signal}")
+    print(f"Bar Angle: {env.barAngle}, Bar Velocity: {env.barAngularVelocity}, Motor Angle: {env.motorAngle}, Control Signal: {control_signal}")
     # print(f"Error: {error}, Control Signal: {control_signal}")
 
     # step environment with pid control signal
-    observation, reward, done, _, _ = env.step(control_signal)
+    observation, reward, done, _, _ = env.step(np.clip(control_signal / 100.0, -1.0, 1.0))
     # render environment
     env.render()
     # reset pid controller and position if pendulum goes out of bounds
