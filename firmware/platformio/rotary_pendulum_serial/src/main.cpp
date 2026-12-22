@@ -5,19 +5,70 @@
 #include "protocol.h"
 #include "utils.h"
 
-// Sensor pins
+// Sensor and stepper pins (per board target)
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#define ENCODER_A 14
+#define ENCODER_B 1
+#define HALL_SENSOR 2
+#define STEP_PIN 41
+#define DIR_PIN 42
+#define ENABLE_PIN 21
+#define ENCODER_PIN_MODE INPUT
+#define STEP_BIT1 (1UL << (STEP_PIN - 32))
+#define DIR_BIT1 (1UL << (DIR_PIN - 32))
+#define HALL_BIT (1UL << HALL_SENSOR)
+#else
 #define ENCODER_A 14
 #define ENCODER_B 27
 #define HALL_SENSOR 26
-
-// Stepper driver pins
 #define STEP_PIN 18
 #define DIR_PIN 19
 #define ENABLE_PIN 23
-
+#define ENCODER_PIN_MODE INPUT_PULLUP
 #define STEP_BIT (1ULL << STEP_PIN)
 #define DIR_BIT (1ULL << DIR_PIN)
 #define HALL_BIT (1ULL << HALL_SENSOR)
+#endif
+
+static inline void IRAM_ATTR writeStepHigh() {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  GPIO.out1_w1ts.val = STEP_BIT1;
+#else
+  GPIO.out_w1ts = STEP_BIT;
+#endif
+}
+
+static inline void IRAM_ATTR writeStepLow() {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  GPIO.out1_w1tc.val = STEP_BIT1;
+#else
+  GPIO.out_w1tc = STEP_BIT;
+#endif
+}
+
+static inline bool IRAM_ATTR readStepHigh() {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  return (GPIO.out1.val & STEP_BIT1) != 0;
+#else
+  return (GPIO.out & STEP_BIT) != 0;
+#endif
+}
+
+static inline void IRAM_ATTR writeDir(bool high) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  if (high) {
+    GPIO.out1_w1ts.val = DIR_BIT1;
+  } else {
+    GPIO.out1_w1tc.val = DIR_BIT1;
+  }
+#else
+  if (high) {
+    GPIO.out_w1ts = DIR_BIT;
+  } else {
+    GPIO.out_w1tc = DIR_BIT;
+  }
+#endif
+}
 
 // Hardware constants
 static const long ENCODER_STEPS_PER_HALF_REV = 1200;  // 600 PPR * 4x quadrature / 2
@@ -61,11 +112,7 @@ bool motorEnabled = true;
 
 static inline void IRAM_ATTR setDirectionUnsafe(bool direction) {
   dir = direction;
-  if (direction) {
-    GPIO.out |= DIR_BIT;
-  } else {
-    GPIO.out &= ~DIR_BIT;
-  }
+  writeDir(direction);
 }
 
 static inline void IRAM_ATTR setStepRateUnsafe(double newSignedSpeed) {
@@ -73,7 +120,7 @@ static inline void IRAM_ATTR setStepRateUnsafe(double newSignedSpeed) {
   if (absSpeed < 1.0) {
     signedSpeed = 0.0;
     timerAlarmDisable(timer);
-    GPIO.out &= ~STEP_BIT;
+    writeStepLow();
     return;
   }
 
@@ -134,11 +181,11 @@ void IRAM_ATTR onTimer() {
   }
 
   // Toggle STEP pin
-  const bool risingEdge = ((GPIO.out & STEP_BIT) == 0);
+  const bool risingEdge = !readStepHigh();
   if (risingEdge) {
-    GPIO.out |= STEP_BIT;
+    writeStepHigh();
   } else {
-    GPIO.out &= ~STEP_BIT;
+    writeStepLow();
   }
 
   if (risingEdge) {
@@ -235,8 +282,8 @@ static void sendTelemetry(double theta, double thetaDot, double motorAngleDeg, u
 }
 
 void setup() {
-  pinMode(ENCODER_A, INPUT_PULLUP);
-  pinMode(ENCODER_B, INPUT_PULLUP);
+  pinMode(ENCODER_A, ENCODER_PIN_MODE);
+  pinMode(ENCODER_B, ENCODER_PIN_MODE);
   pinMode(HALL_SENSOR, INPUT);
   pinMode(ENABLE_PIN, OUTPUT);
   pinMode(STEP_PIN, OUTPUT);
@@ -245,6 +292,9 @@ void setup() {
   digitalWrite(DIR_PIN, LOW);
   digitalWrite(ENABLE_PIN, LOW);  // Active-LOW enable
 
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  ESP32Encoder::useInternalWeakPullResistors = puType::NONE;
+#endif
   ESP32Encoder::isrServiceCpuCore = 1;
   encoder.attachFullQuad(ENCODER_A, ENCODER_B);
   encoder.clearCount();
