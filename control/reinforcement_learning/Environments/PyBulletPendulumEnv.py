@@ -3,7 +3,6 @@ import numpy as np
 import os
 import time
 import pybullet_data
-import copy
 import gymnasium as gym
 from gymnasium import spaces
 

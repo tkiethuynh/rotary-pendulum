@@ -1,42 +1,50 @@
 [project]
 name = "rotary-pendulum-rl"
-version = "0.1.0"
-description = "Rotary pendulum simulation and control experiments."
+version = "0.2.0"
+description = "Rotary pendulum simulation (MuJoCo), classical control, SysID, and RL (SB3 SAC) with ESP32 sim-to-real transfer."
 readme = "README.md"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.10"
 dependencies = [
     "gymnasium>=0.29.1",
     "matplotlib>=3.7.1",
-    "numpy>=1.23.5",
-    "pandas>=2.3.3",
-    "pybullet>=3.2.5",
+    "mujoco>=3.1.0",
+    "numpy>=1.24.0",
     "pyserial>=3.5",
-    "seaborn>=0.12.2",
+    "scipy>=1.11.0",
 ]
 
 [project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
 docs = [
     "sphinx>=7.1.2",
     "sphinx-rtd-theme>=2.0.0",
 ]
 rl = [
-    "rich>=15.0.0",
-    "sb3-contrib>=2.8.0",
-    "stable-baselines3>=2.8.0",
-    "tensorboard>=2.10.1",
-    "torch==2.7.1+cu118",
-    "torchaudio==2.7.1+cu118",
-    "torchvision==0.22.1+cu118",
-    "tqdm>=4.67.3",
+    "rich>=13.7.0",
+    "sb3-contrib>=2.3.0",
+    "stable-baselines3>=2.3.0",
+    "tensorboard>=2.14.0",
+    "torch>=2.2.0",
+    "tqdm>=4.66.0",
 ]
-tensorflow = [
-    "tensorflow==2.10.1",
+pybullet = [
+    "pybullet>=3.2.5",
 ]
 
-[tool.uv]
-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
-index-strategy = "unsafe-best-match"
-required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = [
+    "control/reinforcement_learning/Environments/PyBulletPendulumEnv.py",
+    "simulation/pybullet/main.py",
+]
 
-[[tool.uv.index]]
-url = "https://download.pytorch.org/whl/cu118"
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,46 +1,68 @@
-from ...reinforcement_learning.Environments import RealPendulumEnv as real
-from ...reinforcement_learning.Environments import PyBulletPendulumEnv as pybullet
-from ..classes.EnergyController import EnergyController
+"""Run the energy-based swing-up controller in MuJoCo, PyBullet, or on hardware."""
+
+from __future__ import annotations
+
+import argparse
+
 import numpy as np
-import time
 
-real_pendulum = False
+from control.pid.classes.EnergyController import EnergyController
 
-# Example usage
-energy_controller = EnergyController()
-K_motor = 0.0
-desired_bar_angle = 0
-desired_bar_velocity = 0
-desired_motor_angle = 0
 
-if real_pendulum:
-    # initialize RealPendulum environment
-    env = real.RealPendulumEnv("COM3", 115200)
-else:
-    # initialize PyBulletPendulum environment
-    env = pybullet.PyBulletPendulumEnv(render_mode='human')
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run energy-based swing-up controller.")
+    parser.add_argument("--env", choices=["mujoco", "real", "pybullet"], default="mujoco")
+    parser.add_argument("--port", type=str, default="/dev/ttyUSB0")
+    parser.add_argument("--baudrate", type=int, default=921600)
+    parser.add_argument("--render-mode", type=str, default=None, choices=[None, "human", "rgb_array"])
+    parser.add_argument("--episode-seconds", type=float, default=10.0)
+    parser.add_argument("--episodes", type=int, default=3)
+    return parser.parse_args()
 
-env.maxIter = 1_000_000
-# reset environment to home position
-env.reset()
-# get initial observation
-observation, reward, done, _, _ = env.step(0)
 
-while True:
+def main() -> None:
+    args = parse_args()
+    if args.env == "real":
+        from control.reinforcement_learning.Environments.RealPendulumEnv import RealPendulumEnv
 
-    # # if the angle is between -pi and 0, map it to 2pi to pi
-    # if observation[0] < 0:
-    #     observation[0] = observation[0] + 2 * np.pi
-    # compute error and control signal 
-    control_signal = energy_controller.control(env.barAngle, env.barAngularVelocity)
-    print(f"Bar Angle: {env.barAngle}, Bar Velocity: {env.barAngularVelocity}, Motor Angle: {env.motorAngle}, Control Signal: {control_signal}")
-    # print(f"Error: {error}, Control Signal: {control_signal}")
+        env = RealPendulumEnv(args.port, args.baudrate, episode_seconds=args.episode_seconds)
+    elif args.env == "pybullet":
+        from control.reinforcement_learning.Environments.PyBulletPendulumEnv import PyBulletPendulumEnv
 
-    # step environment with pid control signal
-    observation, reward, done, _, _= env.step(np.clip(control_signal / 100.0, -1.0, 1.0))
-    # render environment
-    env.render()
-    # reset pid controller and position if pendulum goes out of bounds
-    if done:
-        env.reset()
-        energy_controller.reset()
+        env = PyBulletPendulumEnv(render_mode=args.render_mode, episode_seconds=args.episode_seconds)
+    else:
+        from control.reinforcement_learning.Environments.MuJoCoPendulumEnv import MuJoCoPendulumEnv
+
+        env = MuJoCoPendulumEnv(render_mode=args.render_mode, episode_seconds=args.episode_seconds)
+
+    energy_controller = EnergyController()
+    try:
+        for ep in range(args.episodes):
+            if args.env == "mujoco":
+                env.reset(options={"mode": "home"})
+            else:
+                env.reset()
+            energy_controller.reset()
+            terminated = False
+            truncated = False
+            steps = 0
+            max_height = 0.0
+
+            while not (terminated or truncated):
+                control_signal = energy_controller.control(
+                    env.barAngle,
+                    env.barAngularVelocity,
+                    motor_angle=float(np.deg2rad(env.motorAngle)),
+                )
+                action = float(np.clip(control_signal / 100.0, -1.0, 1.0))
+                _, _, terminated, truncated, _ = env.step(np.array([action], dtype=np.float32))
+                max_height = max(max_height, 0.5 * (1.0 - float(np.cos(env.barAngle))))
+                steps += 1
+
+            print(f"Episode {ep + 1}: steps={steps}, max_height={max_height:.3f}, terminated={terminated}")
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

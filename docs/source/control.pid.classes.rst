@@ -1,5 +1,5 @@
 control.pid.classes package
-===========================
+============================
 
 Submodules
 ----------
@@ -16,6 +16,14 @@ control.pid.classes.PIDController module
 ----------------------------------------
 
 .. automodule:: control.pid.classes.PIDController
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+control.pid.classes.SwingUpBalanceController module
+---------------------------------------------------
+
+.. automodule:: control.pid.classes.SwingUpBalanceController
    :members:
    :undoc-members:
    :show-inheritance:

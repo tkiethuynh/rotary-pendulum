@@ -1,255 +1,214 @@
+"""Gymnasium environment for the physical ESP32-based rotary pendulum."""
+
+from __future__ import annotations
+
+import time
+
+import gymnasium as gym
 import numpy as np
 import serial
-import time
-from .SerialReader import SerialReader
-import gymnasium as gym
 from gymnasium import spaces
 
+from .common import PendulumParams, build_observation, compute_reward, normalize_angle
+from .protocol import CommandFrame, encode_command
+from .SerialReader import SerialReader
+
+
 class RealPendulumEnv(gym.Env):
-    """
-    Real rotary pendulum with ESP32
-    """
+    """Real rotary pendulum over 921600-baud framed binary USB serial."""
 
     metadata = {"render_modes": ["human"]}
 
-    def __init__(self, port, baudrate, render_mode="human", episode_seconds=5.0):
-        super(RealPendulumEnv, self).__init__()
-        """
-        Initialize the environment.
-        
-        Args:
-            port (str): The serial port to connect to.
-            baudrate (int): The baudrate to use for the serial connection.
-            render_mode (str, optional): The render mode. Defaults to "human".
+    def __init__(
+        self,
+        port: str,
+        baudrate: int = 921600,
+        render_mode: str | None = None,
+        episode_seconds: float = 5.0,
+        reset_timeout: float = 10.0,
+        serial_timeout: float = 0.05,
+        params: PendulumParams | None = None,
+    ) -> None:
+        super().__init__()
 
-        Returns:
-            None
-        """
-
+        self.params = params if params is not None else PendulumParams()
         self.ser = serial.Serial(
             port=port,
             baudrate=baudrate,
             parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
             bytesize=serial.EIGHTBITS,
-            timeout=1
+            timeout=serial_timeout,
         )
-        self.reader = SerialReader(self.ser, simulation=False)
+        self.reader = SerialReader(self.ser)
         self.reader.start()
+
         self.render_mode = render_mode
         self.name = "RealPendulum"
         self.nbJoint = 1
         self.num_state = 5
         self.action = 0.0
+        self.cmd_seq = 0
+
+        self.barAngle = 0.0
+        self.barAngularVelocity = 0.0
         self.motorAngle = 0.0
         self.motorAngularVelocity = 0.0
-        self._previous_motor_angle = None
-        self._previous_motor_time = None
+        self.last_flags = 0
+        self._previous_motor_angle_deg: float | None = None
+        self._previous_motor_time: float | None = None
+
         self.episode_seconds = float(episode_seconds)
-        self.episode_start_time = None
+        self.reset_timeout = float(reset_timeout)
+        self.episode_start_time: float | None = None
         self.terminated = False
         self.truncated = False
         self.episode_reward = 0.0
         self.iterCount = 0
-        self.maxIter = 1000
-        self.omega_max = 10.0
-        self.motor_angle_limit = 150.0
-        self.max_motor_speed = 4000.0 * (2 * np.pi) / 3200
-        self.range_actions = np.array([-1.0, 1.0])
+        self.episode_angles: list[float] = []
+        self.info: dict = {}
+
+        # Backward-compatible attribute aliases
+        self.omega_max = self.params.omega_max
+        self.motor_angle_limit = self.params.motor_angle_limit_deg
+        self.max_motor_speed = self.params.max_motor_speed
+        self.range_actions = np.array([-1.0, 1.0], dtype=np.float32)
+
         self.observation_space = spaces.Box(low=-1.0, high=1.0, shape=(self.num_state,), dtype=np.float32)
-        self.action_space = spaces.Box(low=self.range_actions[0], high=self.range_actions[1], shape=(1,), dtype=np.float32)
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(1,), dtype=np.float32)
         self.state = np.zeros(self.num_state, dtype=np.float32)
-        self.barAngle = 0.0
-        self.barAngularVelocity = 0.0
-        # variable to store angles of one episode
-        self.episode_angles = []
-    
-    def reset(self, seed=None, options=None):
-        """
-        Reset the environment to the initial state.
 
-        Args:
-            None
+    def send_command(
+        self,
+        speed_normalized: float = 0.0,
+        *,
+        enable_motor: bool = True,
+        home_request: bool = False,
+        zero_encoder: bool = False,
+    ) -> None:
+        """Send a CRC-protected binary command frame to the ESP32."""
+        frame = CommandFrame(
+            speed_normalized=speed_normalized,
+            enable_motor=enable_motor,
+            home_request=home_request,
+            zero_encoder=zero_encoder,
+            seq=self.cmd_seq,
+        )
+        self.cmd_seq = (self.cmd_seq + 1) & 0xFF
+        self.ser.write(encode_command(frame))
 
-        Returns:
-            state (np.array): [bar angle, bar angular velocity]
-            info (dict): Episode information
-        """
-
+    def reset(self, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed, options=options)
 
-        # Reset the episode angles
         self.episode_angles = []
         self.episode_reward = 0.0
+        self.terminated = False
         self.truncated = False
-        self._previous_motor_angle = None
+        self._previous_motor_angle_deg = None
         self._previous_motor_time = None
-        self.episode_start_time = time.monotonic()
-
-        # Send command to pendulum to go to home position.
-        self.send_serial("0,1")
-        # Wait for the pendulum to report it has finished resetting.
-        while (1):
-            self.state, self.motorAngle, self.terminated = self.get_state()
-            if not self.terminated:
-                break
-
-        # Reset iteration count
         self.iterCount = 0
+
+        # Request homing to hall-sensor center.
+        self.send_command(0.0, enable_motor=True, home_request=True)
+
+        wait_start = time.monotonic()
+        while True:
+            self.state, self.motorAngle, self.terminated = self.get_state()
+            frame = self.reader.get_telemetry()
+            if not frame.episode_done and not frame.homing:
+                break
+            if time.monotonic() - wait_start > self.reset_timeout:
+                raise TimeoutError(
+                    f"Timed out after {self.reset_timeout:.1f}s waiting for pendulum to finish homing."
+                )
+            time.sleep(0.005)
+
+        self.episode_start_time = time.monotonic()
         self.info = {"episode": {"r": 0.0, "l": self.iterCount}, "elapsed_time": 0.0}
-
         return self.state.astype(np.float32), self.info
-    
+
     def step(self, action):
-        """
-        Take a step in the environment
-
-        Args:
-            action (float): Normalized motor speed command [-1, 1]
-
-        Returns:
-            state (np.array): [bar angle, bar angular velocity]
-            reward (float): Reward for the current state
-            terminated (bool): Whether the episode is done or not
-            truncated (bool): Whether the episode is truncated or not
-            info (dict): Episode information
-        """
-
-        # Send action to pendulum over serial
-        action_normalized = float(np.clip(np.asarray(action).reshape(-1)[0], -1.0, 1.0))
-        self.send_serial(f"{action_normalized * 100.0},0")
+        action_normalized = float(np.clip(np.asarray(action, dtype=np.float64).reshape(-1)[0], -1.0, 1.0))
         self.action = action_normalized
-        # Read state and episode done flag from serial
-        self.state, self.motorAngle, self.terminated = self.get_state()
+        self.send_command(action_normalized, enable_motor=True, home_request=False)
 
-        # Store the angles of the episode for reward penalty
-        self.episode_angles.append(self.state[1])
-        
-        # Calculate reward
+        self.state, self.motorAngle, self.terminated = self.get_state()
+        self.episode_angles.append(float(self.state[1]))
+
         reward = self.calculate_reward(self.state, action_normalized)
         self.episode_reward += reward
         self.iterCount += 1
-        self.reset_policy(self.maxIter)
+
         elapsed_time = 0.0
         if self.episode_start_time is not None:
             elapsed_time = time.monotonic() - self.episode_start_time
-        self.info = {"episode": {"r": self.episode_reward, "l": self.iterCount}, "elapsed_time": elapsed_time}
+            if elapsed_time >= self.episode_seconds:
+                self.truncated = True
 
+        self.info = {
+            "episode": {"r": self.episode_reward, "l": self.iterCount},
+            "elapsed_time": elapsed_time,
+            "flags": self.last_flags,
+        }
         return self.state.astype(np.float32), reward, self.terminated, self.truncated, self.info
 
-    def send_serial(self, command):
-        """
-        Send a command to the pendulum over serial
+    def get_state(self) -> tuple[np.ndarray, float, bool]:
+        """Convert latest firmware telemetry (already in rad and rad/s) to observation."""
+        frame = self.reader.get_telemetry()
+        # Firmware emits theta in (-pi, pi] rad and theta_dot in rad/s — do NOT re-scale.
+        bar_angle = normalize_angle(frame.theta)
+        bar_angular_velocity = float(frame.theta_dot)
+        motor_angle_deg = float(frame.motor_angle_deg)
+        motor_velocity_deg_s = self.estimate_motor_velocity(motor_angle_deg)
 
-        Args:
-            command (str): [motor speed percentage, reset flag]
-
-        Returns:
-            None
-        """
-
-        self.ser.write(f"{command}\n".encode())
-        # time.sleep(0.1)
-
-    def get_state(self):
-        raw_state, motor_angle, episode_done = self.reader.get_state()
-        bar_angle = float(raw_state[0]) * np.pi
-        bar_angular_velocity = float(raw_state[1]) * self.omega_max
-        motor_velocity = self.estimate_motor_velocity(motor_angle)
         self.barAngle = bar_angle
         self.barAngularVelocity = bar_angular_velocity
-        self.motorAngularVelocity = motor_velocity
+        self.motorAngle = motor_angle_deg
+        self.motorAngularVelocity = float(np.deg2rad(motor_velocity_deg_s))
+        self.last_flags = frame.flags
 
-        normalized_state = np.array(
-            [
-                np.sin(bar_angle),
-                np.cos(bar_angle),
-                np.clip(bar_angular_velocity / self.omega_max, -1.0, 1.0),
-                np.clip(motor_angle / self.motor_angle_limit, -1.0, 1.0),
-                np.clip(np.deg2rad(motor_velocity) / self.max_motor_speed, -1.0, 1.0),
-            ],
-            dtype=np.float32,
+        obs = build_observation(
+            bar_angle=bar_angle,
+            bar_angular_velocity=bar_angular_velocity,
+            motor_angle_rad=float(np.deg2rad(motor_angle_deg)),
+            motor_angular_velocity_rad=self.motorAngularVelocity,
+            params=self.params,
         )
-        return normalized_state, motor_angle, bool(episode_done)
+        out_of_range = bool(frame.episode_done or abs(motor_angle_deg) > self.params.motor_angle_limit_deg)
+        return obs, motor_angle_deg, out_of_range
 
-    def estimate_motor_velocity(self, motor_angle):
+    def estimate_motor_velocity(self, motor_angle_deg: float) -> float:
         current_time = time.monotonic()
-        if self._previous_motor_angle is None or self._previous_motor_time is None:
-            self._previous_motor_angle = motor_angle
+        if self._previous_motor_angle_deg is None or self._previous_motor_time is None:
+            self._previous_motor_angle_deg = motor_angle_deg
             self._previous_motor_time = current_time
             return 0.0
 
         dt = max(current_time - self._previous_motor_time, 1e-6)
-        motor_velocity = (motor_angle - self._previous_motor_angle) / dt
-        self._previous_motor_angle = motor_angle
+        motor_velocity_deg_s = (motor_angle_deg - self._previous_motor_angle_deg) / dt
+        self._previous_motor_angle_deg = motor_angle_deg
         self._previous_motor_time = current_time
-        return motor_velocity
-    
-    def reset_policy(self, reset_count=200):
-        """
-        Policy to reset the environment
+        return motor_velocity_deg_s
 
-        Args:
-            reset_count (int, optional): Number of iterations to wait before resetting the system. Defaults to 200.
-        
-        Returns:
-            None
-        """
+    def calculate_reward(self, state: np.ndarray, action_normalized: float = 0.0) -> float:
+        return compute_reward(state, action_normalized=action_normalized, out_of_range=self.terminated)
 
-        if self.episode_start_time is not None and time.monotonic() - self.episode_start_time >= self.episode_seconds:
-            self.truncated = True
-    
-    def calculate_reward(self, state, action_normalized=0.0):
-        """
-        Calculate the reward for the current state
-
-        Args:
-            state (np.array): [sin(theta), cos(theta), theta_dot, motor_angle, motor_velocity]
-
-        Returns:
-            reward (float): Reward for the current state
-        """
-
-        sin_theta, cos_theta, theta_dot, motor_angle, motor_velocity = state
-
-        upright_reward = 0.5 * (1.0 - cos_theta)
-        velocity_penalty = 0.01 * theta_dot**2
-        motor_angle_penalty = 0.02 * motor_angle**2
-        motor_velocity_penalty = 0.002 * motor_velocity**2
-        action_penalty = 0.001 * action_normalized**2
-
-        reward = (
-            upright_reward
-            - velocity_penalty
-            - motor_angle_penalty
-            - motor_velocity_penalty
-            - action_penalty
-        )
-
-        if upright_reward > 0.97 and abs(theta_dot) < 0.2:
-            reward += 0.25
-
-        if self.terminated:
-            reward -= 2.0
-
-        return float(reward)
-
-    def render(self, camera=False):
-        """
-        Render the state (optional), e.g. display the video stream
-        """
+    def render(self, camera: bool = False) -> None:
         if camera:
-            print("Connect the camera to the pendulum and display the video stream.")
+            print("Connect a camera stream to visualize the real pendulum.")
 
-    def close(self):
-        """
-        Close the serial connection
+    def close(self) -> None:
+        """Stop motor safely, stop reader thread, and close the serial port."""
+        try:
+            if getattr(self.ser, "is_open", False):
+                self.send_command(0.0, enable_motor=False, home_request=False)
+        except (serial.SerialException, OSError):
+            pass
 
-        Args:
-            None
-
-        Returns:
-            None
-        """
-
-        self.ser.close()
+        self.reader.stop()
+        try:
+            if getattr(self.ser, "is_open", False):
+                self.ser.close()
+        except (serial.SerialException, OSError):
+            pass
+        self.reader.join(timeout=1.0)

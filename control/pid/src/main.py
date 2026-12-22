@@ -1,44 +1,87 @@
-from ...reinforcement_learning.Environments import RealPendulumEnv as real
-from ...reinforcement_learning.Environments import PyBulletPendulumEnv as pybullet
-from ..classes.PIDController import PIDController
+"""Run the classical swing-up + LQR balance baseline in MuJoCo or on hardware."""
+
+from __future__ import annotations
+
+import argparse
+
 import numpy as np
 
-real_pendulum = False
+from control.pid.classes.SwingUpBalanceController import SwingUpBalanceController
+from control.reinforcement_learning.Environments.common import normalize_angle
 
-# Example usage
-pid = PIDController(Kp=18, Ki=0.01, Kd=0.001)
-K_motor = 0.0
-desired_bar_angle = 0
-desired_bar_velocity = 0
-desired_motor_angle = 0
 
-if real_pendulum:
-    # initialize RealPendulum environment
-    env = real.RealPendulumEnv("COM3", 115200)
-else:
-    # initialize PyBulletPendulum environment
-    env = pybullet.PyBulletPendulumEnv(render_mode='human')
+def build_env(args: argparse.Namespace):
+    if args.env == "real":
+        from control.reinforcement_learning.Environments.RealPendulumEnv import RealPendulumEnv
 
-env.maxIter = 1_000_000
-# reset environment to home position
-env.reset()
-# get initial observation
-observation, reward, done, _, _ = env.step(0)
+        return RealPendulumEnv(args.port, args.baudrate, episode_seconds=args.episode_seconds)
+    if args.env == "pybullet":
+        from control.reinforcement_learning.Environments.PyBulletPendulumEnv import PyBulletPendulumEnv
 
-while True:
+        return PyBulletPendulumEnv(render_mode=args.render_mode, episode_seconds=args.episode_seconds)
 
-    # compute error and control signal 
-    error = (desired_bar_angle - env.barAngle) + (desired_bar_velocity - env.barAngularVelocity) # + K_motor * (desired_motor_angle - env.motorAngle)
-    control_signal = pid.compute(error)
-    print(f"Bar Angle: {env.barAngle}, Bar Velocity: {env.barAngularVelocity}, Motor Angle: {env.motorAngle}, Control Signal: {control_signal}")
-    # print(f"Error: {error}, Control Signal: {control_signal}")
+    from control.reinforcement_learning.Environments.MuJoCoPendulumEnv import MuJoCoPendulumEnv
 
-    # step environment with pid control signal
-    observation, reward, done, _, _ = env.step(np.clip(control_signal / 100.0, -1.0, 1.0))
-    # render environment
-    env.render()
-    # reset pid controller and position if pendulum goes out of bounds
-    if done:
-        env.reset()
-        pid.integral = 0
-        pid.prev_error = 0
+    return MuJoCoPendulumEnv(
+        render_mode=args.render_mode,
+        episode_seconds=args.episode_seconds,
+        sysid_params_path=args.sysid_params,
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run classical swing-up + LQR balance controller.")
+    parser.add_argument("--env", choices=["mujoco", "real", "pybullet"], default="mujoco")
+    parser.add_argument("--port", type=str, default="/dev/ttyUSB0")
+    parser.add_argument("--baudrate", type=int, default=921600)
+    parser.add_argument("--render-mode", type=str, default=None, choices=[None, "human", "rgb_array"])
+    parser.add_argument("--episode-seconds", type=float, default=10.0)
+    parser.add_argument("--episodes", type=int, default=3)
+    parser.add_argument("--mode", choices=["home", "upright", "random"], default="home")
+    parser.add_argument("--sysid-params", type=str, default=None)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    env = build_env(args)
+    dt = getattr(env, "control_dt", 0.004)
+    controller = SwingUpBalanceController(dt=dt)
+
+    try:
+        for ep in range(args.episodes):
+            if args.env == "mujoco":
+                env.reset(options={"mode": args.mode})
+            else:
+                env.reset()
+            controller.reset()
+            terminated = False
+            truncated = False
+            total_reward = 0.0
+            upright_steps = 0
+            steps = 0
+
+            while not (terminated or truncated):
+                action = controller.act(
+                    bar_angle=env.barAngle,
+                    bar_angular_velocity=env.barAngularVelocity,
+                    motor_angle_rad=float(np.deg2rad(env.motorAngle)),
+                    motor_angular_velocity_rad=float(env.motorAngularVelocity),
+                    dt=dt,
+                )
+                _, reward, terminated, truncated, _ = env.step(np.array([action], dtype=np.float32))
+                total_reward += reward
+                steps += 1
+                if abs(normalize_angle(env.barAngle - np.pi)) < 0.25:
+                    upright_steps += 1
+
+            print(
+                f"Episode {ep + 1}: steps={steps}, reward={total_reward:.2f}, "
+                f"upright={100.0 * upright_steps / max(steps, 1):.1f}%, terminated={terminated}"
+            )
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

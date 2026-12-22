@@ -1,45 +1,51 @@
+"""Discrete-time PID controller with timestep scaling and optional clamping."""
+
+from __future__ import annotations
+
+import numpy as np
+
+
 class PIDController:
-    """
-    PID Controller class
-    """
-    def __init__(self, Kp, Ki, Kd):
-        """
-        Initialize PID controller gains
+    """PID controller supporting explicit ``dt``, anti-windup, and output limits."""
 
-        Args:
-            Kp (float): Proportional gain
-            Ki (float): Integral gain
-            Kd (float): Derivative gain
-        """
-        
-        self.Kp = Kp
-        self.Ki = Ki
-        self.Kd = Kd
-        self.prev_error = 0
-        self.integral = 0
+    def __init__(
+        self,
+        Kp: float,
+        Ki: float,
+        Kd: float,
+        dt: float = 1.0,
+        output_limits: tuple[float, float] | None = None,
+        integral_limits: tuple[float, float] | None = None,
+    ) -> None:
+        self.Kp = float(Kp)
+        self.Ki = float(Ki)
+        self.Kd = float(Kd)
+        self.dt = float(dt)
+        self.output_limits = output_limits
+        self.integral_limits = integral_limits
+        self.prev_error = 0.0
+        self.integral = 0.0
 
-    def compute(self, error):
-        """
-        Compute PID control signal
+    def compute(self, error: float, dt: float | None = None) -> float:
+        """Compute PID control signal for ``error`` over timestep ``dt``."""
+        step_dt = self.dt if dt is None else float(dt)
+        error = float(error)
 
-        Args:
-            error (float): Error signal
+        self.integral += error * step_dt
+        if self.integral_limits is not None:
+            low, high = self.integral_limits
+            self.integral = float(np.clip(self.integral, low, high))
 
-        Returns:
-            control_input (float): PID control signal
-        """
-
-        self.integral += error
-        derivative = error - self.prev_error
+        derivative = (error - self.prev_error) / step_dt if step_dt > 0.0 else 0.0
         control_input = self.Kp * error + self.Ki * self.integral + self.Kd * derivative
         self.prev_error = error
 
-        return control_input
-    
-    def reset(self):
-        """
-        Reset PID controller
-        """
+        if self.output_limits is not None:
+            low, high = self.output_limits
+            control_input = float(np.clip(control_input, low, high))
 
-        self.prev_error = 0
-        self.integral = 0
+        return float(control_input)
+
+    def reset(self) -> None:
+        self.prev_error = 0.0
+        self.integral = 0.0

@@ -6,128 +6,135 @@
 [![GitHub issues](https://img.shields.io/github/issues/PeriniM/Rotary-Pendulum-RL)](https://github.com/PeriniM/Rotary-Pendulum-RL/issues)
 [![GitHub license](https://img.shields.io/github/license/PeriniM/Rotary-Pendulum-RL)](LICENSE)
 
-https://github.com/PeriniM/Rotary-Pendulum-RL/assets/19621159/0168d43d-66d2-4de8-862b-840ff1d75a66
+Open-source Furuta **rotary pendulum** project spanning CAD hardware, ESP32
+embedded firmware, **MuJoCo** simulation, system identification (**SysID**),
+classical swing-up + LQR control, and **Stable-Baselines3 SAC** reinforcement
+learning for sim-to-real transfer.
 
-<!-- ![Rotary Pendulum](docs/assets/rotary_pybullet.jpg) -->
-This is an open source project aimed at introducing people to **robotics**, from the hardware and embedded systems implementation to the software and control algorithms. The goal is to control a real life **rotary pendulum** to make it perform a swing-up and balance task.
+## Documentation
 
-The project is divided into four parts: **hardware**, **firmware**, **simulation** and **control**. The hardware part is responsible for the mechanical design and the electronic components. The firmware part is responsible for the embedded systems implementation. The simulation part is responsible for the simulation of the rotary pendulum in a virtual environment. The control part is responsible for the implementation of the control algorithms.
+Full documentation: [rotary-pendulum-rl.readthedocs.io](https://rotary-pendulum-rl.readthedocs.io/)
 
+## Quick Start
 
-## [Documentation](https://rotary-pendulum-rl.readthedocs.io/)
+Dependencies are managed cross-platform with [`uv`](https://docs.astral.sh/uv/)
+and Python `>=3.10` (tested on Linux, macOS, and Windows).
 
-## Quick Start with uv
-
-This project now uses `uv` and `pyproject.toml` for Python dependencies. On Windows, use Python 3.10 because `tensorflow==2.10.1` is pinned for compatibility.
-
-```powershell
+```bash
+# Base simulation, classical control, and SysID stack (MuJoCo + SciPy + Gymnasium)
 uv sync
-```
 
-Install the RL training stack (Stable-Baselines3 + CUDA PyTorch):
-
-```powershell
+# Add Stable-Baselines3 + PyTorch for RL training
 uv sync --extra rl
+
+# Add pytest + ruff for development
+uv sync --extra dev
+
+# Optional extras
+uv sync --extra docs      # Sphinx documentation build
+uv sync --extra pybullet  # Legacy PyBullet simulator
 ```
 
-Install the older TensorFlow/DQN stack only when needed:
+> **CUDA PyTorch:** On NVIDIA GPUs, install a CUDA build of PyTorch matching
+> your driver (for example, `uv pip install torch --index-url https://download.pytorch.org/whl/cu124`).
 
-```powershell
-uv sync --extra tensorflow
+## Usage
+
+### 1. Classical Swing-Up + LQR Balance Baseline
+
+```bash
+# MuJoCo (default)
+uv run python -m control.pid.src.main --env mujoco --mode home --episode-seconds 10
+
+# Physical ESP32 pendulum
+uv run python -m control.pid.src.main --env real --port /dev/ttyUSB0 --baudrate 921600
 ```
 
-Install the documentation build stack only when needed:
+### 2. System Identification (SysID)
 
-```powershell
-uv sync --extra docs
+Record free-swing decay or swept-sine stepper chirp trajectories, then fit
+MuJoCo pendulum damping, Coulomb friction, inertia scale, and serial latency:
+
+```bash
+# Record excitation rollout (use --env real on hardware)
+uv run python -m control.sysid.record_excitation --env mujoco --mode chirp --duration 5 --output runs/sysid/chirp.npz
+
+# Fit MuJoCo parameters to recorded telemetry
+uv run python -m control.sysid.fit_mujoco --data runs/sysid/chirp.npz --output runs/sysid/fitted_params.json
 ```
 
-Verify GPU-enabled PyTorch:
+### 3. Train & Evaluate SB3 SAC
 
-```powershell
-uv run --extra rl python -c "import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'no cuda')"
+```bash
+# Headless MuJoCo training with domain randomization
+uv run --extra rl python -m control.reinforcement_learning.src.main_sb3 \
+  --sim mujoco --domain-randomization --timesteps 500000 --episode-seconds 5
+
+# Optional: ground training on SysID-fitted parameters
+uv run --extra rl python -m control.reinforcement_learning.src.main_sb3 \
+  --sim mujoco --domain-randomization --sysid-params runs/sysid/fitted_params.json
+
+# Evaluate best saved model (loads matching best_model/vecnormalize.pkl automatically)
+uv run --extra rl python -m control.reinforcement_learning.src.play_sb3 \
+  --model runs/sac/best_model/best_model.zip --episodes 5 --render-mode human
 ```
 
-Train the simulated pendulum with Stable-Baselines3 SAC on GPU:
+Both `MuJoCoPendulumEnv` and `RealPendulumEnv` share the exact same
+observation vector (`[sin(theta), cos(theta), theta_dot, motor_angle, motor_vel]`
+in `[-1, 1]`, with `theta = 0` hanging down and `±π` upright), action space
+(`[-1, 1]` motor speed command), and reward shaping via
+`control/reinforcement_learning/Environments/common.py`.
 
-```powershell
-uv run --extra rl python -m control.reinforcement_learning.src.main_sb3 --timesteps 1000000 --render-mode direct --device cuda --episode-seconds 5
+### 4. ESP32 Firmware (PlatformIO)
+
+The single source of truth for firmware is
+`firmware/platformio/rotary_pendulum_serial/`:
+
+- **921600-baud framed binary serial protocol** with CRC-8/SMBUS
+- **250 Hz fixed control/telemetry loop** with non-blocking stream parser
+- **ISR-safe stepper pulse generator** (`500000 / speed` half-period toggle)
+- **Trapezoidal acceleration ramp** and **150 ms host-disconnect watchdog**
+- **Modulo-wrapped `getTheta()`** and Hall-sensor zeroing gated strictly to homing
+
+```bash
+pio run -d firmware/platformio/rotary_pendulum_serial
+pio run -d firmware/platformio/rotary_pendulum_serial -t upload
 ```
 
-The SAC environment observes `sin(theta)`, `cos(theta)`, pendulum velocity, motor angle, and motor velocity. Its reward is shaped for swing-up: maximize pendulum height, avoid motor travel limits, and only softly penalize velocity/action so the policy can build energy.
+### 5. Tests & Linting
 
-Use the PyBullet GUI during training:
-
-```powershell
-uv run --extra rl python -m control.reinforcement_learning.src.main_sb3 --timesteps 1000000 --render-mode human --device cuda --episode-seconds 5
+```bash
+uv run ruff check control simulation tests
+uv run pytest -v
 ```
-
-Accelerate GUI training by removing the real-time render sleep and stepping more physics ticks per SAC action:
-
-```powershell
-uv run --extra rl python -m control.reinforcement_learning.src.main_sb3 --timesteps 1000000 --render-mode human --device cuda --episode-seconds 5 --no-real-time-render --frame-skip 4
-```
-
-`--episode-seconds 5` limits each episode to 5 seconds of simulated physics time. `direct` mode is much faster for training. `human` mode is useful for visual inspection, but the training loop will run slower because PyBullet rendering and SAC updates share the same process. CUDA accelerates the neural network updates, while PyBullet physics/rendering still runs mostly on the CPU.
-
-Run inference with the best saved SAC model:
-
-```powershell
-uv run --extra rl python -m control.reinforcement_learning.src.play_sb3 --model runs\sac\best_model\best_model.zip --vecnormalize runs\sac\vecnormalize.pkl --episodes 5 --render-mode human --device cuda --episode-seconds 5
-```
-
-The inference script must use the same observation/reward environment version and the same `vecnormalize.pkl` produced during training.
 
 ## Folder Structure
 
-```bash
-├─── hardware
-│   ├─── 3d_models
-│   ├─── BOM
-│   ├─── schematics
-│   └─── instructions
-│
-├─── firmware
-│   ├─── arduino
-│   └─── platformio
-│
-├─── simulation
-│   ├─── urdf
-│   ├─── pybullet
-│   └─── gazebo
-│
-├─── control
-│   ├─── pid
-│   ├─── optimal_control
-│   └─── reinforcement_learning
-│
-└─── docs
-    └─── assets
+```text
+├── hardware/
+│   ├── 3d_models/
+│   ├── BOM/
+│   └── schematics/
+├── firmware/
+│   └── platformio/rotary_pendulum_serial/
+├── simulation/
+│   ├── mujoco/       # Primary MJCF model (rotary_pendulum.xml)
+│   ├── urdf/         # Source Fusion360 URDF + STL meshes
+│   └── pybullet/     # Legacy optional simulator
+├── control/
+│   ├── pid/          # Energy swing-up, PID, and LQR balance controllers
+│   ├── sysid/        # Telemetry recorder + MuJoCo parameter fitter
+│   └── reinforcement_learning/
+│       ├── Environments/  # common, protocol, SerialReader, MuJoCo, Real, PyBullet
+│       └── src/           # main_sb3.py, play_sb3.py
+├── tests/
+└── docs/
 ```
-### 📂[hardware](hardware)
-
-This folder contains the mechanical design and the electronic schematics as well as the instructions on how to build the rotary pendulum.
-It will guide you through the process of 3D printing the parts, choosing the right mechanical and electronic components and assembling the rotary pendulum.
-
-### 📂[firmware](firmware)
-
-This folder contains the microcontroller code that will run on the embedded systems of the rotary pendulum.
-It will guide you through the process of setting up the development environment, compiling and uploading the code to the microcontroller.
-
-### 📂[simulation](simulation)
-
-This folder contains the simulation code that will run on the computer. It will simulate the rotary pendulum in a virtual environment, such as the [PyBullet](https://pybullet.org/wordpress/) or [Gazebo](http://gazebosim.org/) simulators.
-
-### 📂[control](control)
-
-This folder contains the control code that will run on the computer. It will implement the control algorithms that will be used to control the rotary pendulum, from model-free to model-based control algorithms.
 
 ## Contributing
 
-Contributions are what make the open source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
-
-If you want to contribute to this project, please read the [CONTRIBUTING.md](CONTRIBUTING.md) file.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Distributed under the **Apache License 2.0**. See [LICENSE](LICENSE) for more information.
+Distributed under the **Apache License 2.0**. See [LICENSE](LICENSE) for details.

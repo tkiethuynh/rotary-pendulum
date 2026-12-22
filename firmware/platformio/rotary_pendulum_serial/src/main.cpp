@@ -1,180 +1,237 @@
-#include <ESP32Encoder.h>
 #include <Arduino.h>
+#include <ESP32Encoder.h>
+#include <math.h>
+
+#include "protocol.h"
 #include "utils.h"
 
-// Define the pins used by the sensors
+// Sensor pins
 #define ENCODER_A 14
 #define ENCODER_B 27
 #define HALL_SENSOR 26
 
-// Define the pins used by the stepper driver
+// Stepper driver pins
 #define STEP_PIN 18
 #define DIR_PIN 19
 #define ENABLE_PIN 23
-// 1ULL shifts 1 to the left by STEP_PIN positions
+
 #define STEP_BIT (1ULL << STEP_PIN)
-#define DIR_BIT  (1ULL << DIR_PIN)
-#define ENABLE_BIT (1ULL << ENABLE_PIN)
+#define DIR_BIT (1ULL << DIR_PIN)
 #define HALL_BIT (1ULL << HALL_SENSOR)
 
-// Define the number of networks you have
-#define NUM_NETWORKS 3
+// Hardware constants
+static const long ENCODER_STEPS_PER_HALF_REV = 1200;  // 600 PPR * 4x quadrature / 2
+static const int STEPS_PER_REV = 3200;                // 1/16 microstepping
+static const double DEGREES_PER_STEP = 360.0 / static_cast<double>(STEPS_PER_REV);
+static const double MAX_SPEED_STEPS_PER_SEC = 4000.0;       // ~7.854 rad/s
+static const double MAX_ACCEL_STEPS_PER_SEC2 = 40000.0;     // ~78.54 rad/s^2
+static const double HOMING_SPEED_STEPS_PER_SEC = 2000.0;
+static const double RANGE_ANGLE_DEG = 300.0;  // +-150 deg matching Python motor_angle_limit_deg
+static const double MAX_THETA_DOT_RAD_S = 25.0;
+static const unsigned long CONTROL_PERIOD_US = 4000;  // 250 Hz fixed tick
+static const unsigned long WATCHDOG_TIMEOUT_MS = 150;
+static const uint32_t SERIAL_BAUDRATE = 921600;
+static const int HALL_DEBOUNCE_TICKS = 5;
 
-// Create a list of SSID and passwords
-const char* ssids[NUM_NETWORKS] = {"FASTWEB-FC20AB", "ees-lab", "CasaCamilla_3"};
-const char* passwords[NUM_NETWORKS] = {"PP2NEEGH67", "cipiacelafft", "GranseolaCheSiole9102"};
-
-const long encoderSteps = 1200; // Encoder steps per half rotation
 ESP32Encoder encoder(true, NULL, NULL);
+hw_timer_t* timer = NULL;
+portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
 
-const int steps_per_rev = 3200;
-// steps per second
-double maxSpeed = 4000.0; // Max speed in steps per second
-volatile double currentAngle = 0.0; // Current angle of the motor in degrees
-volatile double rangeAngle = 200.0; // Range of motion of the motor in degrees
-volatile const double degreesPerStep = 360.0 / steps_per_rev;
-volatile double speed = 0.0;
-volatile double homingSpeed = 2000.0;
-bool dir = false; // false = counter-clockwise, true = clockwise
+// Shared ISR / loop state (always accessed under timerMux)
+volatile double currentAngleDeg = 0.0;
+volatile double signedSpeed = 0.0;
+volatile double targetSignedSpeed = 0.0;
+volatile bool dir = false;  // false = CCW, true = CW
 volatile long stepCount = 0;
 volatile bool homing = false;
 volatile bool episodeDone = false;
+volatile bool watchdogTriggered = false;
 volatile int hallSensorDebounce = 0;
 volatile bool hallSensorCentering = false;
-// millis variables for timing
-double timestep = 5.0; // ms
-double theta_dot = 0.0;
+
+// Loop-only state
+rp::CommandStreamParser parser;
+uint8_t telemetrySeq = 0;
 double oldTheta = 0.0;
-unsigned long oldTime = 0.0;
+unsigned long lastTickUs = 0;
+unsigned long lastCommandMs = 0;
+bool motorEnabled = true;
 
-hw_timer_t *timer = NULL;
-portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+// ---- ISR-safe lock-free helpers (caller MUST hold timerMux) ----
 
-void sendSerialOutput(double angle, double angularVelocity, double currentAngle, bool episodeDone) {
-  // Format the output string
-  String output = String(angle) + "," + String(angularVelocity) + "," + String(currentAngle) + "," + String(episodeDone);
-  Serial.println(output);
-}
-
-// Function to set direction
-void setDirection(bool direction) {
+static inline void IRAM_ATTR setDirectionUnsafe(bool direction) {
   dir = direction;
-  if (dir) {
-    GPIO.out |= DIR_BIT; // Set direction pin to HIGH
+  if (direction) {
+    GPIO.out |= DIR_BIT;
   } else {
-    GPIO.out &= ~DIR_BIT; // Set direction pin to LOW
+    GPIO.out &= ~DIR_BIT;
   }
 }
 
-// Function to set speed
-void setSpeed(double newSpeed) {
-  if ((int)newSpeed == 0) {
-    portENTER_CRITICAL(&timerMux);
-    speed = newSpeed;
-    timerAlarmDisable(timer);  // Disable the timer
-    portEXIT_CRITICAL(&timerMux);
-    // STEP pin to LOW to ensure the motor is not in mid-step
+static inline void IRAM_ATTR setStepRateUnsafe(double newSignedSpeed) {
+  const double absSpeed = fabs(newSignedSpeed);
+  if (absSpeed < 1.0) {
+    signedSpeed = 0.0;
+    timerAlarmDisable(timer);
     GPIO.out &= ~STEP_BIT;
-  } else {
-    portENTER_CRITICAL(&timerMux);
-    speed = newSpeed;
-    timerAlarmWrite(timer, 1000000 / speed, true); // Update the timer interval
-    timerAlarmEnable(timer);  // Re-enable the timer
-    portEXIT_CRITICAL(&timerMux);
+    return;
   }
+
+  signedSpeed = rp::clip(newSignedSpeed, -MAX_SPEED_STEPS_PER_SEC, MAX_SPEED_STEPS_PER_SEC);
+  setDirectionUnsafe(signedSpeed > 0.0);
+
+  // Timer ticks at 1 MHz (prescaler 80 on 80 MHz APB clock).
+  // onTimer() toggles STEP_PIN once per interrupt, so two interrupts = one full step:
+  // half-period_us = 500000 / steps_per_sec.
+  uint64_t halfPeriodUs = static_cast<uint64_t>(500000.0 / fabs(signedSpeed));
+  if (halfPeriodUs < 20) {
+    halfPeriodUs = 20;
+  }
+  timerAlarmWrite(timer, halfPeriodUs, true);
+  timerAlarmEnable(timer);
 }
 
-// Function to zero the position
-void zeroPosition() {
+static inline void IRAM_ATTR zeroPositionUnsafe() {
+  stepCount = 0;
+  currentAngleDeg = 0.0;
+}
+
+static inline void IRAM_ATTR startHomingUnsafe() {
+  if (fabs(currentAngleDeg) < DEGREES_PER_STEP) {
+    homing = false;
+    episodeDone = false;
+    hallSensorCentering = false;
+    hallSensorDebounce = 0;
+    targetSignedSpeed = 0.0;
+    zeroPositionUnsafe();
+    setStepRateUnsafe(0.0);
+    return;
+  }
+  homing = true;
+  hallSensorCentering = false;
+  hallSensorDebounce = 0;
+  const double homeVel = (currentAngleDeg > 0.0) ? -HOMING_SPEED_STEPS_PER_SEC : HOMING_SPEED_STEPS_PER_SEC;
+  targetSignedSpeed = homeVel;
+  setStepRateUnsafe(homeVel);
+}
+
+// ---- Public thread-safe wrappers ----
+
+static void zeroPosition() {
   portENTER_CRITICAL(&timerMux);
-  stepCount = 0; // Reset step count
+  zeroPositionUnsafe();
   portEXIT_CRITICAL(&timerMux);
 }
 
-// Function to set speed based on percentage
-void setSpeedPercentage(int percentage) {
-  speed = maxSpeed * (percentage / 100.0);
-  setSpeed(speed);
-}
-
-// Function to move to home position
-void moveToHome() {
-  homing = true;
-  if (currentAngle > 0.0) {
-    dir = false;
-  }
-  else if (currentAngle < 0.0) {
-    dir = true;
-  }
-  else {
-    homing = false;
-    episodeDone = false;
-    zeroPosition();
-    setSpeed(0);
-    return;
-  }
-  setDirection(dir);
-  setSpeed(homingSpeed);
-}
+// ---- Timer ISR ----
 
 void IRAM_ATTR onTimer() {
-  // If the speed is set to zero, exit the ISR without toggling the STEP pin
-  if ((int)speed == 0) {
+  portENTER_CRITICAL_ISR(&timerMux);
+
+  if (fabs(signedSpeed) < 1.0) {
+    portEXIT_CRITICAL_ISR(&timerMux);
     return;
   }
-  portENTER_CRITICAL_ISR(&timerMux);
-  
-  // Toggle the step pin for moving the motor
-  if (GPIO.out & STEP_BIT) {
-    GPIO.out &= ~STEP_BIT; // Set step pin to LOW
+
+  // Toggle STEP pin
+  const bool risingEdge = ((GPIO.out & STEP_BIT) == 0);
+  if (risingEdge) {
+    GPIO.out |= STEP_BIT;
   } else {
-    GPIO.out |= STEP_BIT; // Set step pin to HIGH
+    GPIO.out &= ~STEP_BIT;
   }
 
-  if (GPIO.in & HALL_BIT) {
-    zeroPosition();
-  }
+  if (risingEdge) {
+    stepCount += dir ? 1L : -1L;
+    currentAngleDeg = static_cast<double>(stepCount) * DEGREES_PER_STEP;
 
-  // Change steps only when step pin goes HIGH
-  if (GPIO.out & STEP_BIT) {
-    // update the steps the motor has moved from the beginning
-    stepCount += dir ? 1 : -1;
-    // convert steps to degree angle
-    currentAngle = stepCount * degreesPerStep;
-    // if the pendulum is not homing
-    if (!homing){
-      // if it is not inside the permitted range, bring pendulum back to home position
-      if ((currentAngle >= rangeAngle/2 && !episodeDone) || (currentAngle <= -rangeAngle/2 && !episodeDone)) {
+    const bool hallActive = ((GPIO.in & HALL_BIT) != 0);
+    if (!homing) {
+      if (fabs(currentAngleDeg) >= RANGE_ANGLE_DEG * 0.5) {
         episodeDone = true;
-        moveToHome();
+        startHomingUnsafe();
       }
-      else {
-        episodeDone = false;
-      }
-    }
-    // if it is homing
-    else {
-      // check if the hall sensor gets activated and reset the position and speed
-      if (GPIO.in & HALL_BIT && !hallSensorCentering) {
+    } else {
+      // Zero position strictly during homing completion.
+      if (hallActive && !hallSensorCentering) {
         hallSensorCentering = true;
         hallSensorDebounce = 0;
-      }
-      else if (GPIO.in & HALL_BIT && hallSensorCentering) {
+      } else if (hallActive && hallSensorCentering) {
         hallSensorDebounce++;
-      }
-      else if (!(GPIO.in & HALL_BIT) && hallSensorCentering && hallSensorDebounce > 5) {
+      } else if (!hallActive && hallSensorCentering && hallSensorDebounce > HALL_DEBOUNCE_TICKS) {
         hallSensorCentering = false;
         hallSensorDebounce = 0;
         homing = false;
         episodeDone = false;
-        zeroPosition();
-        setSpeed(0);
-        
+        targetSignedSpeed = 0.0;
+        zeroPositionUnsafe();
+        setStepRateUnsafe(0.0);
       }
     }
   }
-  
+
   portEXIT_CRITICAL_ISR(&timerMux);
+}
+
+static void handleCommand(const rp::CommandPacket& cmd) {
+  lastCommandMs = millis();
+
+  const bool enable = (cmd.flags & rp::CMD_FLAG_ENABLE) != 0;
+  motorEnabled = enable;
+  digitalWrite(ENABLE_PIN, enable ? LOW : HIGH);  // Active-LOW enable
+
+  if ((cmd.flags & rp::CMD_FLAG_ZERO_ENCODER) != 0) {
+    encoder.clearCount();
+    oldTheta = 0.0;
+    zeroPosition();
+  }
+
+  portENTER_CRITICAL(&timerMux);
+  watchdogTriggered = false;
+  portEXIT_CRITICAL(&timerMux);
+
+  if ((cmd.flags & rp::CMD_FLAG_HOME) != 0) {
+    portENTER_CRITICAL(&timerMux);
+    episodeDone = true;
+    startHomingUnsafe();
+    portEXIT_CRITICAL(&timerMux);
+    return;
+  }
+
+  if (!enable) {
+    portENTER_CRITICAL(&timerMux);
+    targetSignedSpeed = 0.0;
+    setStepRateUnsafe(0.0);
+    portEXIT_CRITICAL(&timerMux);
+    return;
+  }
+
+  portENTER_CRITICAL(&timerMux);
+  const bool busyHoming = homing;
+  portEXIT_CRITICAL(&timerMux);
+
+  if (!busyHoming) {
+    const double normalized = rp::clip(
+        static_cast<double>(cmd.speed_cmd) / static_cast<double>(rp::SPEED_CMD_SCALE), -1.0, 1.0);
+    portENTER_CRITICAL(&timerMux);
+    targetSignedSpeed = normalized * MAX_SPEED_STEPS_PER_SEC;
+    episodeDone = false;
+    portEXIT_CRITICAL(&timerMux);
+  }
+}
+
+static void sendTelemetry(double theta, double thetaDot, double motorAngleDeg, uint8_t flags) {
+  rp::TelemetryPacket pkt;
+  pkt.flags = flags;
+  pkt.theta = static_cast<float>(theta);
+  pkt.theta_dot = static_cast<float>(thetaDot);
+  const double cdeg = rp::clip(motorAngleDeg * 100.0, -32767.0, 32767.0);
+  pkt.motor_angle_cdeg = static_cast<int16_t>(lround(cdeg));
+  pkt.seq = telemetrySeq++;
+
+  uint8_t frame[rp::TELEMETRY_FRAME_SIZE];
+  rp::encodeTelemetry(pkt, frame);
+  Serial.write(frame, sizeof(frame));
 }
 
 void setup() {
@@ -184,83 +241,74 @@ void setup() {
   pinMode(ENABLE_PIN, OUTPUT);
   pinMode(STEP_PIN, OUTPUT);
   pinMode(DIR_PIN, OUTPUT);
-  digitalWrite(ENABLE_PIN, LOW);  // Enable the motor
+  digitalWrite(STEP_PIN, LOW);
+  digitalWrite(DIR_PIN, LOW);
+  digitalWrite(ENABLE_PIN, LOW);  // Active-LOW enable
 
-  // Connect to WiFi
-  setupWiFi(ssids, passwords, NUM_NETWORKS);
-
-  // to get accurate readings, the encoder ISR should be serviced by a core
-  ESP32Encoder::isrServiceCpuCore=1;
+  ESP32Encoder::isrServiceCpuCore = 1;
   encoder.attachFullQuad(ENCODER_A, ENCODER_B);
   encoder.clearCount();
   encoder.setFilter(1023);
 
-  Serial.begin(115200);
+  Serial.begin(SERIAL_BAUDRATE);
+  Serial.setTimeout(0);
 
-  // Set up the timer
-  timer = timerBegin(0, 80, true); // Timer 0, prescaler 80, counting up
-  timerAttachInterrupt(timer, &onTimer, true); // Attach onTimer function
-  timerAlarmEnable(timer); // Enable the timer
+  timer = timerBegin(0, 80, true);  // 80 MHz / 80 = 1 MHz tick
+  timerAttachInterrupt(timer, &onTimer, true);
+  timerAlarmDisable(timer);
+
+  oldTheta = rp::getTheta(encoder.getCount(), ENCODER_STEPS_PER_HALF_REV);
+  lastTickUs = micros();
+  lastCommandMs = millis();
 }
 
 void loop() {
-  // get encoder count
-  long currentCount = encoder.getCount();
-  // map it in range [-3.14, 3.14]
-  double theta = getTheta(currentCount, encoderSteps);
-
-  // Check for incoming serial data if episode is not done
-  if (Serial.available() > 0 && !episodeDone) {
-    String command = Serial.readStringUntil('\n'); // Read the incoming data until newline
-    command.trim(); // Remove any whitespace
-
-    // Parse the command and execute it
-    if (command.length() > 0) {
-      // parse the command, for example "-20,0" to set the speed
-      int commaIndex = command.indexOf(',');
-      if (commaIndex != -1) {
-        String speedStr = command.substring(0, commaIndex);
-        String episodeStr = command.substring(commaIndex + 1);
-
-        // clip speed percentage to [-100, 100]
-        int speedPercentage = clip(speedStr.toInt(), -100, 100);
-        bool episode = episodeStr.toInt(); // Convert episode to boolean (0 or 1)
-
-        // if episode is not done
-        if (!episode) {
-          // Update speed and direction based on the command
-          if (speedPercentage < 0) {
-            dir = false;
-            setDirection(dir); // Set direction counterclockwise
-            speedPercentage = -speedPercentage; // Make the percentage positive
-          } else if (speedPercentage > 0) {
-            dir = true;
-            setDirection(dir); // Set direction clockwise
-          }
-          else {
-            speedPercentage = 0;
-          }
-
-          setSpeedPercentage(speedPercentage); // Set speed as a percentage of max speed
-          episodeDone = false;
-        }
-        else {
-          // If episode is done, bring pendulum back to home position
-          episodeDone = true;
-          moveToHome();
-        }
-      }
+  // Non-blocking drain of incoming binary command frames
+  rp::CommandPacket cmd;
+  while (Serial.available() > 0) {
+    const int raw = Serial.read();
+    if (raw >= 0 && parser.feed(static_cast<uint8_t>(raw), &cmd)) {
+      handleCommand(cmd);
     }
   }
 
-  // send data to serial
-  if (millis() - oldTime >= timestep) {
-    theta_dot = (theta - oldTheta) / (timestep/1000.0);
-    // clip theta_dot to [-10, 10]
-    theta_dot = clip(theta_dot, -10.0, 10.0);
-    sendSerialOutput(theta, theta_dot, currentAngle, episodeDone);
-    oldTime = millis();
-    oldTheta = theta;    
+  const unsigned long nowUs = micros();
+  const unsigned long elapsedUs = nowUs - lastTickUs;
+  if (elapsedUs < CONTROL_PERIOD_US) {
+    return;
   }
-  
+  const double dt = static_cast<double>(elapsedUs) * 1e-6;
+  lastTickUs = nowUs;
+
+  const unsigned long nowMs = millis();
+
+  // Host-disconnect watchdog & trapezoidal stepper acceleration ramp
+  portENTER_CRITICAL(&timerMux);
+  if (!homing && motorEnabled && (nowMs - lastCommandMs > WATCHDOG_TIMEOUT_MS)) {
+    watchdogTriggered = true;
+    targetSignedSpeed = 0.0;
+  }
+  if (!homing) {
+    const double ramped = rp::rampSpeed(signedSpeed, targetSignedSpeed, MAX_ACCEL_STEPS_PER_SEC2, dt);
+    setStepRateUnsafe(ramped);
+  }
+  const double angleSnapshot = currentAngleDeg;
+  const bool doneSnapshot = episodeDone;
+  const bool homingSnapshot = homing;
+  const bool wdSnapshot = watchdogTriggered;
+  portEXIT_CRITICAL(&timerMux);
+
+  const long count = encoder.getCount();
+  const double theta = rp::getTheta(count, ENCODER_STEPS_PER_HALF_REV);
+  const double dTheta = rp::wrapAngleDiff(theta - oldTheta);
+  const double thetaDot = rp::clip(dTheta / dt, -MAX_THETA_DOT_RAD_S, MAX_THETA_DOT_RAD_S);
+  oldTheta = theta;
+
+  uint8_t flags = 0;
+  if (doneSnapshot) flags |= rp::TLM_FLAG_EPISODE_DONE;
+  if (homingSnapshot) flags |= rp::TLM_FLAG_HOMING;
+  if (wdSnapshot) flags |= rp::TLM_FLAG_WATCHDOG;
+  if (digitalRead(HALL_SENSOR) == HIGH) flags |= rp::TLM_FLAG_HALL_ACTIVE;
+
+  sendTelemetry(theta, thetaDot, angleSnapshot, flags);
 }

@@ -1,6 +1,7 @@
-
-void setupWiFi(const char* ssids[], const char* passwords[], int NUM_NETWORKS);
-double getTheta(long encoderPosition, long encoderSteps);
-double clip(double n, double lower, double upper);
-
 #pragma once
+
+#include "protocol.h"
+
+using rp::clip;
+using rp::getTheta;
+using rp::wrapAngleDiff;
